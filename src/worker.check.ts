@@ -7,7 +7,7 @@ import os from "os";
 import path from "path";
 import { BuildReporter, retryDelays, workerCall } from "./api";
 import { prepareBuild } from "./steps/config";
-import { keystoreAlias, privateKeyAliases } from "./steps/android";
+import { buildAndroid, keystoreAlias, privateKeyAliases } from "./steps/android";
 import { execFileSync } from "child_process";
 import { BuildBundle } from "./types";
 import { MobileBuildWorker, visibility } from "./worker";
@@ -117,6 +117,16 @@ import { applyBranding } from "./steps/assets";
   gen("second");
   assert.throws(() => keystoreAlias(ks, "pass123456"), /holds 2 keys \(my-upload, second\)/);
   assert.deepEqual(privateKeyAliases("Alias name: ca\nEntry type: trustedCertEntry\n\nAlias name: k\nEntry type: PrivateKeyEntry\n"), ["k"]);
+
+  // 16 KB check: a checkout that has the script fails its build when the script does; older ones build as before.
+  const ab = path.join(workDir, "android-build");
+  fs.mkdirSync(path.join(ab, "android"), { recursive: true });
+  fs.mkdirSync(path.join(ab, "scripts"));
+  fs.writeFileSync(path.join(ab, "android", "gradlew"), "#!/bin/sh\nexit 0\n");
+  const signing: any = { android: { keystorePath: ks, keystoreAlias: "k", keystorePasswordSecret: "s", keyPasswordSecret: "k" } };
+  await buildAndroid(ab, signing);
+  fs.writeFileSync(path.join(ab, "scripts", "check-16kb.js"), `process.exit(process.argv[2].endsWith("bundle/release/app-release.aab") ? 1 : 0)`);
+  await assert.rejects(buildAndroid(ab, signing), /16 KB CHECK\] Failed with exit code 1/);
 
   // OTA jobs: routed by `type`, run with stub git/yarn/npx on PATH that log their args.
   const bin = path.join(workDir, "bin");

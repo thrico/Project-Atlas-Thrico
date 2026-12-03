@@ -66,6 +66,12 @@ export async function buildAndroid(workDir: string, payload: MobilePublishPayloa
   cleanAppleDoubleFiles(workDir);
   await executeCommand("./gradlew", ["assembleRelease", ...signingArgs], androidDir, "GRADLE ASSEMBLE", androidEnv());
   await executeCommand("./gradlew", ["bundleRelease", ...signingArgs], androidDir, "GRADLE BUNDLE", androidEnv());
+
+  // Play refuses libraries without 16 KB page support; stop here, not after the upload. Releases before Expo 53 have no such script.
+  const check = path.join(workDir, "scripts", "check-16kb.js");
+  if (fs.existsSync(check)) {
+    await executeCommand("node", [check, path.join(androidDir, "app", "build", "outputs", "bundle", "release", "app-release.aab")], workDir, "16 KB CHECK");
+  }
 }
 
 /**
