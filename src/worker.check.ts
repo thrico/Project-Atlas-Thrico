@@ -14,6 +14,7 @@ import { MobileBuildWorker, visibility } from "./worker";
 import { networkRetry, otaTimeLimit, otaWorkRoot } from "./ota";
 import { REPO } from "./steps/repository";
 import sharp from "sharp";
+import { applyBranding } from "./steps/assets";
 
 (async () => {
   const calls: { url: string; body: any }[] = [];
@@ -204,6 +205,33 @@ exit 0`;
   assert.deepEqual(events(), []);
   assert.deepEqual(deleted.splice(0), ["c2"]);
 
+  // Store build: the native files point at the same Expo project and channel a send publishes to.
+  const manifest = "android/app/src/main/AndroidManifest.xml";
+  const plist = "ios/Thrico/Supporting/Expo.plist";
+  const storeBuild = async (name: string, eas: Record<string, any>) => {
+    const dir = path.join(workDir, name);
+    const write = (f: string, text: string) => (fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }), fs.writeFileSync(path.join(dir, f), text));
+    write(manifest, `<meta-data android:name="expo.modules.updates.EXPO_UPDATE_URL" android:value="https://u.expo.dev/thrico"/>
+<meta-data android:name="expo.modules.updates.UPDATES_CONFIGURATION_REQUEST_HEADERS_KEY" android:value="{&quot;expo-channel-name&quot;:&quot;production&quot;}"/>`);
+    write(plist, `<key>EXUpdatesURL</key>\n<string>https://u.expo.dev/thrico</string>\n<key>expo-channel-name</key>\n<string>production</string>`);
+    write("app.json", JSON.stringify({ expo: { name: "Thrico", owner: "thrico_1", slug: "thrico", extra: { router: {}, eas: { projectId: "thrico" } }, updates: { enabled: true, url: "https://u.expo.dev/thrico" } } }));
+    await applyBranding(dir, prepareBuild(dir, { ...bundle, app: { ...bundle.app, eas }, secrets: {} }));
+    return [manifest, plist].map((f) => {
+      const text = fs.readFileSync(path.join(dir, f), "utf8");
+      return [/u\.expo\.dev\/([^"<]*)/.exec(text)![1], /expo-channel-name(?:&quot;:&quot;|<\/key>\s*<string>)([^&<]*)/.exec(text)![1]];
+    });
+  };
+  const easProjectId = "bc86f517-0000-4000-8000-000000000000";
+  assert.deepEqual(await storeBuild("s-own", { easProjectId, otaChannel: "1.0.229" }), [[easProjectId, "1.0.229"], [easProjectId, "1.0.229"]]);
+  await storeBuild("s-json", { easProjectId, otaChannel: "live", expoOwner: "acme", slug: "acme-app" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(workDir, "s-json", "app.json"), "utf8")).expo, {
+    name: "Thrico", owner: "acme", slug: "acme-app", extra: { router: {}, eas: { projectId: easProjectId } },
+    updates: { enabled: true, url: `https://u.expo.dev/${easProjectId}`, requestHeaders: { "expo-channel-name": "live" } },
+  });
+  assert.deepEqual(await storeBuild("s-default", { easProjectId }), [[easProjectId, "production"], [easProjectId, "production"]]);
+  assert.deepEqual(await storeBuild("s-none", {}), [["thrico", "app-com-brand-app"], ["thrico", "app-com-brand-app"]]);
+  await assert.rejects(storeBuild("s-bad", { easProjectId, otaChannel: "my channel" }), /Invalid OTA channel "my channel"/);
+
   // OTA send: always into the app's own Expo project, with the app's token, branded for the app.
   const eas = "npx -y eas-cli@27.2.0";
   const send = { type: "ota-send", requestId: "o1", appId: "ibpc", groupId: "0f1e2d3c-4b5a", target: "app-com-ibpc-dubai", message: "Fix the feed" };
@@ -246,6 +274,12 @@ exit 0`;
   commands();
   assert.deepEqual(events(), [{ event: "ota.sent", appId: "ibpc", requestId: "o2", status: "failure", error: "[eas update:republish] Failed with exit code 1" }]);
 
+  details("o4", { ...ownProject, action: "send", channel: "1.0.229" });
+  await deliver({ ...send, requestId: "o4" }, "o4");
+  assert.ok(commands().includes(`${eas} update --channel 1.0.229 --message Fix the feed --platform all --non-interactive --json`), "a channel named after a version");
+  assert.equal(events()[0].status, "success");
+  cdnHits.splice(0);
+
   details("o3", { error: "This OTA send is not pending" }, 409);
   await deliver({ ...send, requestId: "o3" }, "o3");
   assert.deepEqual([commands(), events()], [[], []], "a send that is no longer pending does nothing");
@@ -255,6 +289,11 @@ exit 0`;
   details("n2", { ...ownProject, action: "send", app: undefined });
   await deliver({ ...send, requestId: "n1" }, "n1");
   await deliver({ ...send, requestId: "n2" }, "n2");
+  // A badly typed Expo field is named, with its value.
+  for (const [id, bad] of Object.entries({ f1: { owner: "@thrico_1" }, f2: { slug: "IBPC Dubai" }, f3: { channel: "production " } })) {
+    details(id, { ...ownProject, action: "send", ...bad });
+    await deliver({ ...send, requestId: id }, id);
+  }
   // Bad input never reaches a command; too many deliveries give up with a failure event.
   await deliver({ ...send, requestId: "x; rm -rf /" }, "s3");
   await deliver(send, "s4", 4);
@@ -262,11 +301,14 @@ exit 0`;
   assert.deepEqual(events().map((e) => [e.status, e.error]), [
     ["failure", "The backend is out of date; update thrico-logic"],
     ["failure", "The backend is out of date; update thrico-logic"],
+    ["failure", 'Invalid Expo owner "@thrico_1"'],
+    ["failure", 'Invalid Expo app slug "IBPC Dubai"'],
+    ["failure", 'Invalid OTA channel "production "'],
     ["failure", "Invalid request x; rm -rf /"],
     ["failure", "The build worker gave up after 3 attempts"],
   ]);
   await deliver({ type: "nope" }, "x1");
-  assert.deepEqual(deleted.splice(0), ["o1", "o2", "o2b", "o3", "n1", "n2", "s3", "s4", "x1"]);
+  assert.deepEqual(deleted.splice(0), ["o1", "o2", "o2b", "o4", "o3", "n1", "n2", "f1", "f2", "f3", "s3", "s4", "x1"]);
 
   // Time limit kills the running command and fails the send.
   otaTimeLimit.ms = 200;

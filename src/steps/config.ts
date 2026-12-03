@@ -2,6 +2,23 @@ import fs from "fs";
 import path from "path";
 import { BuildBundle, MobilePublishPayload } from "../types";
 
+export const EXPO_PROJECT_ID = /^[0-9a-f-]{36}$/i;
+export const OTA_CHANNEL = /^[A-Za-z0-9_.-]{1,64}$/; // dots too: a channel can be named after a version
+
+/** Where the app's OTA updates come from; the channel default matches ownExpoProject() in thrico-logic. */
+function expoProject(eas: Record<string, any> = {}) {
+  if (!eas.easProjectId) return undefined;
+  const expo: NonNullable<MobilePublishPayload["expo"]> = {
+    projectId: eas.easProjectId,
+    channel: eas.otaChannel || "production",
+    owner: eas.expoOwner,
+    slug: eas.slug,
+  };
+  if (!EXPO_PROJECT_ID.test(expo.projectId)) throw new Error(`Invalid Expo project ${JSON.stringify(expo.projectId)}`);
+  if (!OTA_CHANNEL.test(expo.channel)) throw new Error(`Invalid OTA channel ${JSON.stringify(expo.channel)}`);
+  return expo;
+}
+
 export const keysDir = (workDir: string) => path.join(workDir, ".build-keys");
 
 /**
@@ -80,6 +97,7 @@ export function prepareBuild(workDir: string, bundle: BuildBundle): MobilePublis
       primaryGradientStart: b.primaryGradientStart,
       primaryGradientEnd: b.primaryGradientEnd,
     },
+    expo: expoProject(app.eas),
     git: { branch: build.gitRef },
   };
 }

@@ -76,6 +76,9 @@ export interface MobilePublishPayload {
     primaryGradientEnd?: string;
   };
 
+  /** The app's own Expo project, where its OTA updates are published. Unset until an admin fills it in. */
+  expo?: { projectId: string; channel: string; owner?: string; slug?: string };
+
   git: {
     branch: string;
   };

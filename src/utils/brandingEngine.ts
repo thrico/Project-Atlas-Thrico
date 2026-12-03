@@ -10,12 +10,28 @@ export const otaTarget = (nativeId?: string): string => {
   return `app-${nativeId.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
 };
 
-/** Replace the channel in one file; fail the build if the setting isn't there (it would stay on "production"). */
-const setOtaChannel = (file: string, pattern: RegExp, channel: string) => {
+/** Replace one OTA setting in a file; fail the build if it isn't there (the app would follow Thrico's own updates). */
+const setOtaSetting = (file: string, pattern: RegExp, value: string) => {
   const content = fs.readFileSync(file, 'utf8');
-  if (!pattern.test(content)) throw new Error(`OTA channel setting not found in ${file}`);
-  fs.writeFileSync(file, content.replace(pattern, `$1${channel}$2`));
+  if (!pattern.test(content)) throw new Error(`OTA setting not found in ${file}`);
+  fs.writeFileSync(file, content.replace(pattern, `$1${value}$2`));
 };
+
+/** Put the app's own Expo project in app.json (store builds and OTA sends), instead of Thrico's. */
+export function pointAtProject(dir: string, d: NonNullable<MobilePublishPayload['expo']>) {
+  const p = path.join(dir, 'app.json');
+  const json = JSON.parse(fs.readFileSync(p, 'utf8'));
+  const expo = (json.expo ??= {});
+  if (d.owner) expo.owner = d.owner;
+  if (d.slug) expo.slug = d.slug;
+  expo.extra = { ...expo.extra, eas: { ...expo.extra?.eas, projectId: d.projectId } };
+  expo.updates = {
+    ...expo.updates,
+    url: `https://u.expo.dev/${d.projectId}`,
+    requestHeaders: { ...expo.updates?.requestHeaders, 'expo-channel-name': d.channel },
+  };
+  fs.writeFileSync(p, JSON.stringify(json, null, 2));
+}
 
 export class BrandingEngine {
   /** `native: false` (OTA sends) changes only what the JS bundle reads; native files are left alone. */
@@ -174,14 +190,20 @@ export class BrandingEngine {
     }
     console.log('Injected environment variables into .env');
 
-    // 9. OTA channel: each app follows its own EAS channel/branch, so an update reaches it only when
-    //    an admin sends it from the dashboard. Must match otaTarget() in @thrico/database.
+    // 9. OTA: the app follows its own Expo project and channel, where the dashboard's Send publishes.
+    //    Without a project it gets a channel of its own in Thrico's, so Thrico's updates never reach it.
     if (!native) return;
-    const target = otaTarget(payload.android?.packageName || payload.ios?.bundleId);
+    const channel = payload.expo?.channel ?? otaTarget(payload.android?.packageName || payload.ios?.bundleId);
     const manifestPath = path.join(workingDir, 'android', 'app', 'src', 'main', 'AndroidManifest.xml');
     const expoPlistPath = path.join(workingDir, 'ios', 'Thrico', 'Supporting', 'Expo.plist');
-    setOtaChannel(manifestPath, /(&quot;expo-channel-name&quot;:&quot;)[^&]*(&quot;)/, target);
-    setOtaChannel(expoPlistPath, /(<key>expo-channel-name<\/key>\s*<string>)[^<]*(<\/string>)/, target);
-    console.log(`Set OTA channel to ${target}`);
+    setOtaSetting(manifestPath, /(&quot;expo-channel-name&quot;:&quot;)[^&]*(&quot;)/, channel);
+    setOtaSetting(expoPlistPath, /(<key>expo-channel-name<\/key>\s*<string>)[^<]*(<\/string>)/, channel);
+    if (payload.expo) {
+      pointAtProject(workingDir, payload.expo);
+      const url = `https://u.expo.dev/${payload.expo.projectId}`;
+      setOtaSetting(manifestPath, /(android:name="expo\.modules\.updates\.EXPO_UPDATE_URL" android:value=")[^"]*(")/, url);
+      setOtaSetting(expoPlistPath, /(<key>EXUpdatesURL<\/key>\s*<string>)[^<]*(<\/string>)/, url);
+    }
+    console.log(`Set OTA channel to ${channel} in ${payload.expo ? `Expo project ${payload.expo.projectId}` : "Thrico's Expo project (the app has none set)"}`);
   }
 }

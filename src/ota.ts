@@ -4,10 +4,11 @@ import { execFileSync } from "child_process";
 import { ApiError, workerCall } from "./api";
 import { REPO } from "./steps/repository";
 import { pinYarn1 } from "./steps/dependencies";
-import { keysDir, prepareBuild } from "./steps/config";
+import { EXPO_PROJECT_ID, keysDir, OTA_CHANNEL, prepareBuild } from "./steps/config";
 import { applyBranding, downloadAssets } from "./steps/assets";
 import { applyDynamicWhitelabeling } from "./steps/whitelabel";
 import { BuildBundle } from "./types";
+import { pointAtProject } from "./utils/brandingEngine";
 import { commandContext, executeCommand } from "./utils/command";
 import { cleanAppleDoubleFiles, resolveBuildsRoot } from "./utils/workRoot";
 
@@ -113,12 +114,11 @@ async function sendIntoOwnProject(requestId: string, appId: string, d: OwnProjec
   console.log(
     `OTA send ${requestId} details: appId=${appId}, action=${d.action}, projectId=${JSON.stringify(d.projectId)}, owner=${JSON.stringify(d.owner)}, slug=${JSON.stringify(d.slug)}, channel=${JSON.stringify(d.channel)}`,
   );
-  if (!/^[0-9a-f-]{36}$/i.test(d.projectId ?? "")) throw new Error(`Invalid Expo project ${d.projectId}`);
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(d.channel ?? "") || !/^[A-Za-z0-9_.-]{1,100}$/.test(d.slug ?? "") || !/^[A-Za-z0-9_.-]{1,100}$/.test(d.owner ?? "")) {
-    throw new Error(
-      `Invalid Expo owner (${JSON.stringify(d.owner)}), slug (${JSON.stringify(d.slug)}) or channel (${JSON.stringify(d.channel)})`,
-    );
-  }
+  if (!EXPO_PROJECT_ID.test(d.projectId ?? "")) throw new Error(`Invalid Expo project ${d.projectId}`);
+  // Quoted in the error, so a stray space or a display name typed in the dashboard is visible.
+  if (!/^[A-Za-z0-9_.-]{1,100}$/.test(d.owner ?? "")) throw new Error(`Invalid Expo owner ${JSON.stringify(d.owner)}`);
+  if (!/^[A-Za-z0-9_.-]{1,100}$/.test(d.slug ?? "")) throw new Error(`Invalid Expo app slug ${JSON.stringify(d.slug)}`);
+  if (!OTA_CHANNEL.test(d.channel ?? "")) throw new Error(`Invalid OTA channel ${JSON.stringify(d.channel)}`);
   if (!d.expoToken) throw new Error("The app's Expo token is missing");
   let live = "";
   await inWorkDir(`ota-send-${requestId}`, async (dir) => {
@@ -209,18 +209,6 @@ function parseUpdate(out: string) {
   };
   if (!update.groupId || !update.runtimeVersion) throw new Error("eas update returned no group or runtime version");
   return update;
-}
-
-/** Point the checkout at the app's own Expo project, so EAS publishes there and the app finds it. */
-function pointAtProject(dir: string, d: Pick<OwnProject, "projectId" | "owner" | "slug">) {
-  const p = path.join(dir, "app.json");
-  const json = JSON.parse(fs.readFileSync(p, "utf8"));
-  const expo = (json.expo ??= {});
-  expo.owner = d.owner;
-  expo.slug = d.slug;
-  expo.extra = { ...expo.extra, eas: { ...expo.extra?.eas, projectId: d.projectId } };
-  expo.updates = { ...expo.updates, url: `https://u.expo.dev/${d.projectId}` };
-  fs.writeFileSync(p, JSON.stringify(json, null, 2));
 }
 
 /** Strip plugins and dynamic configs so EAS CLI doesn't try to resolve uninstalled node_modules. */
