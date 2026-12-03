@@ -3,6 +3,7 @@ import path from "path";
 import fs from "fs";
 import { spawnSync } from "child_process";
 import { executeCommand } from "../utils/command";
+import { cleanAppleDoubleFiles } from "../utils/workRoot";
 import { MobilePublishPayload } from "../types";
 
 /** Source maps go to Sentry only with SENTRY_AUTH_TOKEN; without it the app's Sentry plugin would fail the build. */
@@ -62,6 +63,7 @@ export async function buildAndroid(workDir: string, payload: MobilePublishPayloa
     `-Pandroid.injected.signing.key.password=${payload.android.keyPasswordSecret}`,
   ];
 
+  cleanAppleDoubleFiles(workDir);
   await executeCommand("./gradlew", ["assembleRelease", ...signingArgs], androidDir, "GRADLE ASSEMBLE", androidEnv());
   await executeCommand("./gradlew", ["bundleRelease", ...signingArgs], androidDir, "GRADLE BUNDLE", androidEnv());
 }

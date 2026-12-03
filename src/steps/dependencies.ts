@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { executeCommand } from "../utils/command";
+import { cleanAppleDoubleFiles } from "../utils/workRoot";
 
 /**
  * Declare Yarn 1 in the clone's package.json. Otherwise Yarn takes the packageManager of a parent
@@ -39,5 +40,6 @@ export async function installDependencies(workDir: string): Promise<void> {
   }
 
   console.log("Applying patches...");
+  cleanAppleDoubleFiles(workDir);
   await executeCommand("npx", ["patch-package"], workDir, "PATCH-PACKAGE");
 }

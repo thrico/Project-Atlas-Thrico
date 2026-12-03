@@ -2,6 +2,7 @@ import path from "path";
 import { ApiError, BuildReporter } from "./api";
 import { BuildBundle, MobilePublishPayload } from "./types";
 import { commandContext } from "./utils/command";
+import { resolveBuildsRoot } from "./utils/workRoot";
 import {
   initAndClone,
   prepareBuild,
@@ -55,6 +56,7 @@ export class BuildPipeline {
     };
 
     const steps = async () => {
+      this.workDir = path.join(resolveBuildsRoot(), build.id);
       let artifacts: Record<string, string> = {};
       let payload!: MobilePublishPayload;
       await step("Clone", async () => ({ commit: await initAndClone(this.workDir, build.gitRef) }));

@@ -1,4 +1,5 @@
 import { executeCommand } from "../utils/command";
+import { cleanAppleDoubleFiles } from "../utils/workRoot";
 import { MobilePublishPayload } from "../types";
 
 export async function applyDynamicWhitelabeling(workDir: string, payload: MobilePublishPayload): Promise<void> {
@@ -7,7 +8,9 @@ export async function applyDynamicWhitelabeling(workDir: string, payload: Mobile
   // Changing the App Font
   if (payload.branding.font) {
     console.log(`Installing font: ${payload.branding.font}`);
+    cleanAppleDoubleFiles(workDir);
     await executeCommand("npx", ["yarn", "add", payload.branding.font], workDir, "YARN ADD FONT");
+    cleanAppleDoubleFiles(workDir);
     
     console.log(`Running font injector script for: ${payload.branding.font}`);
     await executeCommand("node", ["scripts/ci-set-font.js", payload.branding.font], workDir, "SET FONT");

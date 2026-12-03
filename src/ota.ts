@@ -9,6 +9,7 @@ import { applyBranding, downloadAssets } from "./steps/assets";
 import { applyDynamicWhitelabeling } from "./steps/whitelabel";
 import { BuildBundle } from "./types";
 import { commandContext, executeCommand } from "./utils/command";
+import { cleanAppleDoubleFiles, resolveBuildsRoot } from "./utils/workRoot";
 
 /** SQS bodies from thrico-logic for OTA jobs (message group "ota"); store builds have no `type`. */
 export type OtaMessage =
@@ -35,7 +36,8 @@ async function retryNetwork(label: string, step: () => Promise<unknown>) {
     }
   }
 }
-export const otaWorkRoot = { dir: path.join(process.cwd(), "builds") };
+const defaultOtaWorkRoot = path.join(process.cwd(), "builds");
+export const otaWorkRoot = { dir: defaultOtaWorkRoot };
 
 /** Same contract as the GitHub Action: register the update group with thrico-logic. */
 export async function runOtaCandidate(job: { commit: string }) {
@@ -238,9 +240,10 @@ function stripConfigPlugins(dir: string) {
 
 /** Fresh folder, removed afterwards; commands are killed after the OTA time limit. */
 async function inWorkDir(name: string, fn: (dir: string) => Promise<void>) {
-  const dir = path.join(otaWorkRoot.dir, name);
+  const root = otaWorkRoot.dir === defaultOtaWorkRoot ? resolveBuildsRoot() : otaWorkRoot.dir;
+  const dir = path.join(root, name);
   fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(otaWorkRoot.dir, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(new Error(`Timed out after ${otaTimeLimit.ms / 60_000} minutes`)), otaTimeLimit.ms);
   commandContext.signal = abort.signal;
@@ -251,18 +254,5 @@ async function inWorkDir(name: string, fn: (dir: string) => Promise<void>) {
     clearTimeout(timer);
     commandContext.signal = undefined;
     fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-/**
- * Recursively remove macOS AppleDouble `._*` sidecar files that macOS creates on
- * non-HFS+ volumes (e.g. exFAT SSDs). These break Metro (binary `.__layout.tsx`),
- * patch-package (`._react-native+…`), and other tools that glob for source files.
- */
-function cleanAppleDoubleFiles(dir: string) {
-  try {
-    execFileSync("find", [dir, "-name", "._*", "-type", "f", "-delete"], { stdio: "ignore" });
-  } catch {
-    // Best-effort: some files may already have been removed or be on broken symlinks.
   }
 }

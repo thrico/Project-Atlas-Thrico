@@ -4,6 +4,7 @@ import path from "path";
 import { execFileSync } from "child_process";
 import { MobilePublishPayload } from "../types";
 import { executeCommand } from "../utils/command";
+import { cleanAppleDoubleFiles } from "../utils/workRoot";
 import { sentryEnv } from "./android";
 
 export const keychainName = (buildId: string) => `build-${buildId}.keychain`;
@@ -89,6 +90,7 @@ export async function buildIOS(
   // ─── 2. Install CocoaPods dependencies ───
 
   console.log("Installing CocoaPods...");
+  cleanAppleDoubleFiles(workDir);
   await executeCommand("pod", ["install"], iosDir, "IOS PODS");
 
   // ─── 3. Setup Fastlane ───
