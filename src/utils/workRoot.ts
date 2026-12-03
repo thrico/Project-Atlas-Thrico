@@ -60,13 +60,22 @@ export function resolveBuildsRoot(): string {
         { stdio: "inherit" },
       );
     }
-    const attachOut = execFileSync("hdiutil", ["attach", "-nobrowse", bundlePath], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const mountMatch = /\t(\/Volumes\/[^\t\r\n]+)$/m.exec(attachOut);
-    const apfsMount = mountMatch?.[1]?.trim() || `/Volumes/${SPARSEBUNDLE_VOLNAME}`;
+    const attach = () =>
+      execFileSync("hdiutil", ["attach", "-nobrowse", "-owners", "on", bundlePath], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    let attachOut = attach();
+    let mountMatch = /\t(\/Volumes\/[^\t\r\n]+)$/m.exec(attachOut);
+    let apfsMount = mountMatch?.[1]?.trim() || `/Volumes/${SPARSEBUNDLE_VOLNAME}`;
     if (fs.existsSync(apfsMount)) {
+      const info = execFileSync("diskutil", ["info", apfsMount], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      if (/Owners:\s*Disabled/i.test(info)) {
+        execFileSync("hdiutil", ["detach", apfsMount], { stdio: "ignore" });
+        attachOut = attach();
+        mountMatch = /\t(\/Volumes\/[^\t\r\n]+)$/m.exec(attachOut);
+        apfsMount = mountMatch?.[1]?.trim() || apfsMount;
+      }
       const buildsDir = path.join(apfsMount, "builds");
       fs.mkdirSync(buildsDir, { recursive: true });
       return buildsDir;
