@@ -110,9 +110,14 @@ type OwnProject = {
  * Rollback: put the earlier group back on that channel. Both with the app's token. Returns the group now live.
  */
 async function sendIntoOwnProject(requestId: string, appId: string, d: OwnProject, message: string): Promise<string> {
+  console.log(
+    `OTA send ${requestId} details: appId=${appId}, action=${d.action}, projectId=${JSON.stringify(d.projectId)}, owner=${JSON.stringify(d.owner)}, slug=${JSON.stringify(d.slug)}, channel=${JSON.stringify(d.channel)}`,
+  );
   if (!/^[0-9a-f-]{36}$/i.test(d.projectId ?? "")) throw new Error(`Invalid Expo project ${d.projectId}`);
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(d.channel ?? "") || !/^[A-Za-z0-9_.-]{1,100}$/.test(d.slug ?? "") || !/^[A-Za-z0-9_.-]{1,100}$/.test(d.owner ?? "")) {
-    throw new Error("Invalid Expo owner, slug or channel");
+    throw new Error(
+      `Invalid Expo owner (${JSON.stringify(d.owner)}), slug (${JSON.stringify(d.slug)}) or channel (${JSON.stringify(d.channel)})`,
+    );
   }
   if (!d.expoToken) throw new Error("The app's Expo token is missing");
   let live = "";
