@@ -41,6 +41,7 @@ export function exfatMountPoint(targetPath: string): string | null {
  * - On macOS, if the default `builds/` folder sits on an ExFAT/FAT volume, stores builds inside an
  *   APFS sparsebundle on that same volume so extended attributes never emit `._*` AppleDouble files
  *   (which crash Gradle's Kotlin InstrumentationAnalysisTransform, Metro, and patch-package).
+ * - Throws when that volume can't be used: a build on ExFAT only fails minutes later, with an unrelated error.
  */
 export function resolveBuildsRoot(): string {
   const configured = process.env.BUILD_WORK_DIR?.trim();
@@ -60,30 +61,29 @@ export function resolveBuildsRoot(): string {
         { stdio: "inherit" },
       );
     }
-    const attach = () =>
-      execFileSync("hdiutil", ["attach", "-nobrowse", "-owners", "on", bundlePath], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    let attachOut = attach();
-    let mountMatch = /\t(\/Volumes\/[^\t\r\n]+)$/m.exec(attachOut);
-    let apfsMount = mountMatch?.[1]?.trim() || `/Volumes/${SPARSEBUNDLE_VOLNAME}`;
-    if (fs.existsSync(apfsMount)) {
-      const info = execFileSync("diskutil", ["info", apfsMount], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    // Already mounted without ownership (e.g. from Finder)? `attach -owners on` then fails with "Resource busy", so eject first.
+    const defaultMount = `/Volumes/${SPARSEBUNDLE_VOLNAME}`;
+    if (fs.existsSync(defaultMount)) {
+      const info = execFileSync("diskutil", ["info", defaultMount], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
       if (/Owners:\s*Disabled/i.test(info)) {
-        execFileSync("hdiutil", ["detach", apfsMount], { stdio: "ignore" });
-        attachOut = attach();
-        mountMatch = /\t(\/Volumes\/[^\t\r\n]+)$/m.exec(attachOut);
-        apfsMount = mountMatch?.[1]?.trim() || apfsMount;
+        execFileSync("hdiutil", ["detach", defaultMount], { stdio: ["ignore", "ignore", "pipe"] });
       }
-      const buildsDir = path.join(apfsMount, "builds");
-      fs.mkdirSync(buildsDir, { recursive: true });
-      return buildsDir;
     }
+    const attachOut = execFileSync("hdiutil", ["attach", "-nobrowse", "-owners", "on", bundlePath], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const apfsMount = /\t(\/Volumes\/[^\t\r\n]+)$/m.exec(attachOut)?.[1]?.trim() || defaultMount;
+    if (!fs.existsSync(apfsMount)) throw new Error(`${apfsMount} is not mounted`);
+    const buildsDir = path.join(apfsMount, "builds");
+    fs.mkdirSync(buildsDir, { recursive: true });
+    return buildsDir;
   } catch (e: any) {
-    console.warn(`Could not mount APFS build volume (${e.message}); falling back to ${defaultDir}`);
+    throw new Error(
+      `Could not open the APFS build volume ${SPARSEBUNDLE_NAME} on ${exfatRoot} (${e.message.trim()}). ` +
+        `Close anything using /Volumes/${SPARSEBUNDLE_VOLNAME}, eject it, then queue the build again.`,
+    );
   }
-  return defaultDir;
 }
 
 /**
