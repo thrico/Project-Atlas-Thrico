@@ -7,7 +7,7 @@ import os from "os";
 import path from "path";
 import { BuildReporter, retryDelays, workerCall } from "./api";
 import { prepareBuild } from "./steps/config";
-import { keystoreAlias, privateKeyAliases } from "./steps/android";
+import { keystoreAlias, playRetry, privateKeyAliases, uploadAndroid } from "./steps/android";
 import { execFileSync } from "child_process";
 import { BuildBundle } from "./types";
 import { MobileBuildWorker, visibility } from "./worker";
@@ -336,6 +336,24 @@ exit 0`;
   assert.equal(sqsCalls.length, after, "no renewals after the job ended");
   events();
   commands();
+
+  // Play upload: an expired edit is uploaded again (3 tries in all); any other Play error is final.
+  playRetry.delayMs = 10;
+  const play = { android: { serviceJsonPath: "/k.json", packageName: "com.x" } } as any;
+  const playError = (message: string, failures: number) => {
+    fs.writeFileSync(`${cmdLog}.fails`, "x".repeat(failures));
+    stub("fastlane", `n=$(wc -c < "${cmdLog}.fails"); [ "$n" -eq 0 ] && exit 0
+printf '%*s' $((n - 1)) '' > "${cmdLog}.fails"; echo "[!] Google Api Error: Invalid request - ${message}" >&2; exit 1`);
+  };
+  playError("This edit has expired, please create a new Edit.", 1);
+  await uploadAndroid(workDir, play);
+  assert.deepEqual(commands(), ["fastlane publish", "fastlane publish"]);
+  playError("This edit has expired, please create a new Edit.", 9);
+  await assert.rejects(uploadAndroid(workDir, play), /exit code 1/);
+  assert.equal(commands().length, 3);
+  playError("Version code 18 has already been used.", 9);
+  await assert.rejects(uploadAndroid(workDir, play), /exit code 1/);
+  assert.equal(commands().length, 1);
 
   fs.rmSync(workDir, { recursive: true, force: true });
   server.close();

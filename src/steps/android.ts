@@ -2,7 +2,7 @@ import shell from "shelljs";
 import path from "path";
 import fs from "fs";
 import { spawnSync } from "child_process";
-import { executeCommand } from "../utils/command";
+import { commandContext, executeCommand } from "../utils/command";
 import { cleanAppleDoubleFiles } from "../utils/workRoot";
 import { MobilePublishPayload } from "../types";
 
@@ -68,6 +68,8 @@ export async function buildAndroid(workDir: string, payload: MobilePublishPayloa
   await executeCommand("./gradlew", ["bundleRelease", ...signingArgs], androidDir, "GRADLE BUNDLE", androidEnv());
 }
 
+export const playRetry = { attempts: 3, delayMs: 30_000 }; // shortened by the self-check
+
 /**
  * Uploads the AAB to the Play internal track as a draft release: never another track, and an admin
  * rolls it out in Play Console (draft also works for apps Play still lists as draft).
@@ -100,6 +102,17 @@ platform :android do
 end`,
   );
 
-  await executeCommand("fastlane", ["publish"], androidDir, "FASTLANE ANDROID PUBLISH", androidEnv());
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await executeCommand("fastlane", ["publish"], androidDir, "FASTLANE ANDROID PUBLISH", androidEnv());
+      break;
+    } catch (e: any) {
+      // Play drops an open edit when the app changes meanwhile (e.g. in Play Console). Nothing was committed, so a
+      // new run with a new edit is safe; any other error is final.
+      if (attempt >= playRetry.attempts || commandContext.signal?.aborted || !/edit has expired/i.test(e.output ?? "")) throw e;
+      (commandContext.log ?? console.log)(`Google Play dropped the edit; uploading again (${attempt + 1}/${playRetry.attempts})`);
+      await new Promise((r) => setTimeout(r, playRetry.delayMs));
+    }
+  }
   return { storeUpload: { track: "internal", status: "draft", message: "Draft release on the Play internal track" } };
 }

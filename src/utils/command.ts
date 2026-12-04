@@ -21,6 +21,8 @@ export async function executeCommand(
     log(`$ ${logPrefix}`);
     let stdout = ""; // resolved for commands whose output is parsed (eas --json)
     proc.stdout.on("data", (data) => (stdout += data));
+    let stderr = "";
+    proc.stderr.on("data", (data) => (stderr += data));
 
     for (const stream of [proc.stdout, proc.stderr]) {
       let rest = "";
@@ -36,7 +38,7 @@ export async function executeCommand(
 
     proc.on("close", (code) => {
       if (code === 0) resolve(stdout);
-      else reject(new Error(`[${logPrefix}] Failed with exit code ${code}`));
+      else reject(Object.assign(new Error(`[${logPrefix}] Failed with exit code ${code}`), { output: stdout + stderr }));
     });
 
     proc.on("error", (err) => {
