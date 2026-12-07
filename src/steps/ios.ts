@@ -124,6 +124,8 @@ export async function buildIOS(
   }
 
   const exportMethod = payload.ios.exportMethod || "app-store";
+  // DerivedData and the archive go in the build folder on the build volume, which is deleted after the
+  // build; Xcode's defaults are in ~/Library on the nearly full internal disk.
 
   // Build the xcargs string
   let xcargs = `CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='${p12Sha1}' DEVELOPMENT_TEAM='${payload.ios.teamId}'`;
@@ -150,6 +152,8 @@ platform :ios do
       clean: true,
       output_directory: "./build",
       output_name: "Application.ipa",
+      derived_data_path: ${JSON.stringify(path.join(iosDir, "build", "DerivedData"))},
+      archive_path: ${JSON.stringify(path.join(iosDir, "build", "Application.xcarchive"))},
       xcargs: "${xcargs}",
       export_options: {
         signingStyle: "manual",
