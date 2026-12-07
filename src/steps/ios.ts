@@ -24,6 +24,7 @@ export async function buildIOS(
 
   let profileUUIDStr: string | undefined;
   let profileCertSha1s: string[] = [];
+  let profileBundleId = payload.ios.bundleId;
   {
     // Install provisioning profile to ~/Library/MobileDevice/Provisioning Profiles/
     const profilesDir = path.join(
@@ -45,6 +46,9 @@ export async function buildIOS(
     const uuidMatch = execFileSync("security", ["cms", "-D", "-i", provisionProfilePath], { encoding: "utf8" });
     const profileUUID = /<key>UUID<\/key>\s*<string>(.*?)<\/string>/.exec(uuidMatch)?.[1];
     if (!profileUUID) throw new Error("Could not read the UUID of the provisioning profile.");
+    // The bundle ID the profile is for (application-identifier minus the team prefix), for the export options.
+    const appId = /<key>application-identifier<\/key>\s*<string>(.*?)<\/string>/.exec(uuidMatch)?.[1];
+    if (appId?.includes(".")) profileBundleId = appId.slice(appId.indexOf(".") + 1);
     // SHA-1s of the certificates the profile allows, to check the .p12 against below.
     const certsBlock = /<key>DeveloperCertificates<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(uuidMatch)?.[1] || "";
     profileCertSha1s = [...certsBlock.matchAll(/<data>([\s\S]*?)<\/data>/g)].map((m) =>
@@ -146,7 +150,12 @@ platform :ios do
       clean: true,
       output_directory: "./build",
       output_name: "Application.ipa",
-      xcargs: "${xcargs}"
+      xcargs: "${xcargs}",
+      export_options: {
+        signingStyle: "manual",
+        signingCertificate: "${p12Sha1}",
+        provisioningProfiles: { ${JSON.stringify(profileBundleId)} => "${profileUUIDStr || ""}" }
+      }
     )
   end
 end`;
