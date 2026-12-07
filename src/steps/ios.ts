@@ -23,6 +23,7 @@ export async function buildIOS(
   if (!teamId) throw new Error("Apple team ID is missing on the app.");
 
   let profileUUIDStr: string | undefined;
+  let profileCertSha1s: string[] = [];
   {
     // Install provisioning profile to ~/Library/MobileDevice/Provisioning Profiles/
     const profilesDir = path.join(
@@ -44,6 +45,11 @@ export async function buildIOS(
     const uuidMatch = execFileSync("security", ["cms", "-D", "-i", provisionProfilePath], { encoding: "utf8" });
     const profileUUID = /<key>UUID<\/key>\s*<string>(.*?)<\/string>/.exec(uuidMatch)?.[1];
     if (!profileUUID) throw new Error("Could not read the UUID of the provisioning profile.");
+    // SHA-1s of the certificates the profile allows, to check the .p12 against below.
+    const certsBlock = /<key>DeveloperCertificates<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(uuidMatch)?.[1] || "";
+    profileCertSha1s = [...certsBlock.matchAll(/<data>([\s\S]*?)<\/data>/g)].map((m) =>
+      crypto.createHash("sha1").update(Buffer.from(m[1].replace(/\s+/g, ""), "base64")).digest("hex").toUpperCase(),
+    );
     fs.copyFileSync(provisionProfilePath, path.join(profilesDir, `${profileUUID}.mobileprovision`));
     console.log(`Provisioning profile installed as ${profileUUID}.mobileprovision`);
     profileUUIDStr = profileUUID;
@@ -87,6 +93,19 @@ export async function buildIOS(
     "SET PARTITION LIST",
   );
 
+  // Sign with the exact certificate from the .p12. "Apple Distribution" alone lets Xcode pick any
+  // same-named identity in the login keychain, which may not be the one in the profile.
+  const identities = execFileSync("security", ["find-identity", "-v", "-p", "codesigning", keychain], { encoding: "utf8" });
+  const p12Sha1 = /\)\s+([0-9A-F]{40})\s+"Apple Distribution/.exec(identities)?.[1];
+  if (!p12Sha1) throw new Error("No 'Apple Distribution' identity with a private key found in the .p12.");
+  console.log(`Signing certificate from .p12: ${p12Sha1}; profile allows: ${profileCertSha1s.join(", ") || "(none read)"}`);
+  if (profileCertSha1s.length && !profileCertSha1s.includes(p12Sha1)) {
+    throw new Error(
+      `The provisioning profile does not include the certificate in the .p12 (SHA-1 ${p12Sha1}). ` +
+        `It allows: ${profileCertSha1s.join(", ")}. Upload the .p12 for one of those, or a profile that includes this certificate.`,
+    );
+  }
+
   // ─── 2. Install CocoaPods dependencies ───
 
   console.log("Installing CocoaPods...");
@@ -103,7 +122,7 @@ export async function buildIOS(
   const exportMethod = payload.ios.exportMethod || "app-store";
 
   // Build the xcargs string
-  let xcargs = `CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' DEVELOPMENT_TEAM='${payload.ios.teamId}'`;
+  let xcargs = `CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='${p12Sha1}' DEVELOPMENT_TEAM='${payload.ios.teamId}'`;
 
   const fastfileContent = `default_platform(:ios)
 
@@ -114,7 +133,7 @@ platform :ios do
       use_automatic_signing: false,
       path: "Thrico.xcodeproj",
       team_id: "${payload.ios.teamId}",
-      code_sign_identity: "Apple Distribution",
+      code_sign_identity: "${p12Sha1}",
       profile_name: "${profileUUIDStr || ""}",
       targets: ["Thrico"]
     )
