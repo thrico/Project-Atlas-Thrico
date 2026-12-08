@@ -15,6 +15,7 @@ import { networkRetry, otaTimeLimit, otaWorkRoot } from "./ota";
 import { REPO } from "./steps/repository";
 import sharp from "sharp";
 import { applyBranding } from "./steps/assets";
+import { applyDeepLinks } from "./utils/brandingEngine";
 
 (async () => {
   const calls: { url: string; body: any }[] = [];
@@ -231,6 +232,49 @@ exit 0`;
   assert.deepEqual(await storeBuild("s-default", { easProjectId }), [[easProjectId, "production"], [easProjectId, "production"]]);
   assert.deepEqual(await storeBuild("s-none", {}), [["thrico", "app-com-brand-app"], ["thrico", "app-com-brand-app"]]);
   await assert.rejects(storeBuild("s-bad", { easProjectId, otaChannel: "my channel" }), /Invalid OTA channel "my channel"/);
+
+  // Deep links: the app's own scheme replaces thrico://, hosts become app links and associated domains.
+  {
+    const dir = path.join(workDir, "deep-links");
+    const write = (f: string, text: string) => (fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }), fs.writeFileSync(path.join(dir, f), text));
+    const read = (f: string) => fs.readFileSync(path.join(dir, f), "utf8");
+    // Shapes copied from thrico-mobile.
+    write("app.json", JSON.stringify({ expo: { name: "Thrico", scheme: "thrico" } }));
+    write("ios/Thrico/Info.plist", `<key>CFBundleURLSchemes</key>\n\t\t\t<array>\n\t\t\t\t<string>thrico</string>\n\t\t\t\t<string>com.pulseplaydigital.thrico</string>\n\t\t\t</array>`);
+    write("ios/Thrico/Thrico.entitlements", `<plist version="1.0">\n  <dict>\n    <key>aps-environment</key>\n    <string>production</string>\n  </dict>\n</plist>`);
+    write(manifest, `<activity android:name=".MainActivity" android:exported="true">
+      <intent-filter>
+        <data android:scheme="thrico"/>
+        <data android:scheme="com.pulseplaydigital.thrico"/>
+      </intent-filter>
+    </activity>
+    <activity android:name="com.facebook.react.devsupport.DevSettingsActivity" android:exported="false"/>`);
+    const links = { scheme: "acme", domains: [{ label: "Community", host: "community.acme.com" }, { label: "Web", host: "acme.com" }] };
+    const payload = prepareBuild(dir, { ...bundle, app: { ...bundle.app, deepLinks: links }, secrets: {} });
+    assert.deepEqual(payload.deepLinks, { scheme: "acme", hosts: ["community.acme.com", "acme.com"] });
+    applyDeepLinks(dir, payload.deepLinks);
+    assert.equal(JSON.parse(read("app.json")).expo.scheme, "acme");
+    assert.match(read("ios/Thrico/Info.plist"), /<string>acme<\/string>\s*<string>com\.pulseplaydigital\.thrico<\/string>/);
+    const m = read(manifest);
+    assert.ok(m.includes(`<data android:scheme="acme"/>`) && !m.includes(`android:scheme="thrico"`));
+    assert.match(m, /<intent-filter android:autoVerify="true">[\s\S]*android:scheme="https"[\s\S]*android:host="community\.acme\.com"[\s\S]*android:host="acme\.com"[\s\S]*<\/intent-filter>\s*<\/activity>\s*<activity android:name="com\.facebook/);
+    const ent = read("ios/Thrico/Thrico.entitlements");
+    assert.match(ent, /aps-environment[\s\S]*associated-domains<\/key>\s*<array>\s*<string>applinks:community\.acme\.com<\/string>\s*<string>applinks:acme\.com<\/string>\s*<\/array>\s*<\/dict>/);
+    // A second build replaces the domains instead of adding another key.
+    applyDeepLinks(dir, { scheme: undefined, hosts: ["x.acme.com"] });
+    assert.equal(read("ios/Thrico/Thrico.entitlements").match(/associated-domains/g)!.length, 1);
+    // OTA: only app.json changes.
+    write("app.json", JSON.stringify({ expo: { scheme: "thrico" } }));
+    write(manifest, "untouched");
+    applyDeepLinks(dir, payload.deepLinks, { native: false });
+    assert.deepEqual([JSON.parse(read("app.json")).expo.scheme, read(manifest)], ["acme", "untouched"]);
+    // Nothing set: files keep thrico://.
+    applyDeepLinks(dir, { hosts: [] });
+    assert.equal(read(manifest), "untouched");
+    // Bad values from the API never reach the native files.
+    assert.throws(() => prepareBuild(dir, { ...bundle, app: { ...bundle.app, deepLinks: { scheme: "a\"/><x" } }, secrets: {} }), /Invalid URL scheme/);
+    assert.throws(() => prepareBuild(dir, { ...bundle, app: { ...bundle.app, deepLinks: { domains: [{ label: "x", host: "a.com\"/>" }] } }, secrets: {} }), /Invalid link domain/);
+  }
 
   // OTA send: always into the app's own Expo project, with the app's token, branded for the app.
   const eas = "npx -y eas-cli@27.2.0";

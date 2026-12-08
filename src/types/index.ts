@@ -19,6 +19,8 @@ export interface BuildBundle {
     android: { keystoreAlias?: string; [k: string]: any };
     ios: { appleTeamId?: string; [k: string]: any };
     eas: Record<string, any>;
+    /** Set on the dashboard's Deep links page; missing on builds queued before it existed. */
+    deepLinks?: { scheme?: string; domains?: { label: string; host: string }[] };
     cdnUrl: string;
   };
   secrets: Record<string, { kind: 'text' | 'file'; fileName?: string; value: string }>;
@@ -78,6 +80,9 @@ export interface MobilePublishPayload {
 
   /** The app's own Expo project, where its OTA updates are published. Unset until an admin fills it in. */
   expo?: { projectId: string; channel: string; owner?: string; slug?: string };
+
+  /** The app's own URL scheme (instead of thrico://) and universal/app link hosts. */
+  deepLinks: { scheme?: string; hosts: string[] };
 
   git: {
     branch: string;

@@ -19,6 +19,17 @@ function expoProject(eas: Record<string, any> = {}) {
   return expo;
 }
 
+// Same rules as checkDeepLinks in thrico-logic: these go into Info.plist, entitlements and the manifest.
+export const URL_SCHEME = /^[a-z][a-z0-9+.-]{1,31}$/;
+export const LINK_HOST = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+function deepLinks(d: BuildBundle["app"]["deepLinks"] = {}): MobilePublishPayload["deepLinks"] {
+  if (d.scheme && !URL_SCHEME.test(d.scheme)) throw new Error(`Invalid URL scheme ${JSON.stringify(d.scheme)}`);
+  const hosts = (d.domains ?? []).map((x) => x.host);
+  for (const h of hosts) if (!LINK_HOST.test(h)) throw new Error(`Invalid link domain ${JSON.stringify(h)}`);
+  return { scheme: d.scheme, hosts };
+}
+
 export const keysDir = (workDir: string) => path.join(workDir, ".build-keys");
 
 /**
@@ -98,6 +109,7 @@ export function prepareBuild(workDir: string, bundle: BuildBundle): MobilePublis
       primaryGradientEnd: b.primaryGradientEnd,
     },
     expo: expoProject(app.eas),
+    deepLinks: deepLinks(app.deepLinks),
     git: { branch: build.gitRef },
   };
 }

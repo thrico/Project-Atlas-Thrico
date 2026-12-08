@@ -33,6 +33,50 @@ export function pointAtProject(dir: string, d: NonNullable<MobilePublishPayload[
   fs.writeFileSync(p, JSON.stringify(json, null, 2));
 }
 
+/** Replace with `pattern`'s groups kept; fail the build when it isn't there rather than ship thrico://. */
+const replaceIn = (file: string, pattern: RegExp, replacement: string, what: string) => {
+  const content = fs.readFileSync(file, 'utf8');
+  if (!pattern.test(content)) throw new Error(`${what} not found in ${file}`);
+  fs.writeFileSync(file, content.replace(pattern, replacement));
+};
+
+/**
+ * The app's own URL scheme and link domains. app.json always (the JS bundle reads the scheme, OTA too);
+ * Info.plist, entitlements and the manifest only for store builds.
+ */
+export function applyDeepLinks(dir: string, links: MobilePublishPayload['deepLinks'], { native = true } = {}) {
+  const { scheme, hosts } = links;
+  if (scheme) {
+    const p = path.join(dir, 'app.json');
+    const json = JSON.parse(fs.readFileSync(p, 'utf8'));
+    (json.expo ??= {}).scheme = scheme;
+    fs.writeFileSync(p, JSON.stringify(json, null, 2));
+  }
+  if (!native) return;
+  const manifest = path.join(dir, 'android', 'app', 'src', 'main', 'AndroidManifest.xml');
+  if (scheme) {
+    replaceIn(path.join(dir, 'ios', 'Thrico', 'Info.plist'), /(<key>CFBundleURLSchemes<\/key>\s*<array>\s*<string>)thrico(<\/string>)/, `$1${scheme}$2`, 'The thrico URL scheme');
+    replaceIn(manifest, /(<data android:scheme=")thrico("\/>)/, `$1${scheme}$2`, 'The thrico URL scheme');
+  }
+  if (hosts.length) {
+    const data = hosts.map((h) => `\n        <data android:host="${h}"/>`).join('');
+    // Verified https links open the app instead of the browser; each host serves /.well-known/assetlinks.json.
+    replaceIn(
+      manifest,
+      /(<activity android:name="\.MainActivity"[\s\S]*?)(\n\s*<\/activity>)/,
+      `$1\n      <intent-filter android:autoVerify="true">\n        <action android:name="android.intent.action.VIEW"/>\n        <category android:name="android.intent.category.DEFAULT"/>\n        <category android:name="android.intent.category.BROWSABLE"/>\n        <data android:scheme="https"/>${data}\n      </intent-filter>$2`,
+      'MainActivity'
+    );
+    const entitlements = path.join(dir, 'ios', 'Thrico', 'Thrico.entitlements');
+    const domains = `<key>com.apple.developer.associated-domains</key>\n    <array>${hosts.map((h) => `\n      <string>applinks:${h}</string>`).join('')}\n    </array>`;
+    const content = fs.readFileSync(entitlements, 'utf8');
+    const existing = /<key>com\.apple\.developer\.associated-domains<\/key>\s*<array>[\s\S]*?<\/array>/;
+    if (existing.test(content)) fs.writeFileSync(entitlements, content.replace(existing, domains));
+    else replaceIn(entitlements, /(\n\s*<\/dict>\s*<\/plist>)/, `\n    ${domains}$1`, 'The entitlements dict');
+  }
+  console.log(`Deep links: scheme ${scheme ?? 'thrico (not set)'}, domains ${hosts.join(', ') || 'none'}`);
+}
+
 export class BrandingEngine {
   /** `native: false` (OTA sends) changes only what the JS bundle reads; native files are left alone. */
   static async applyBranding(workingDir: string, payload: MobilePublishPayload, { native = true } = {}) {
@@ -190,7 +234,10 @@ export class BrandingEngine {
     }
     console.log('Injected environment variables into .env');
 
-    // 9. OTA: the app follows its own Expo project and channel, where the dashboard's Send publishes.
+    // 9. Deep links: the app's own scheme and link domains (app.json for OTA too).
+    applyDeepLinks(workingDir, payload.deepLinks, { native });
+
+    // 10. OTA: the app follows its own Expo project and channel, where the dashboard's Send publishes.
     //    Without a project it gets a channel of its own in Thrico's, so Thrico's updates never reach it.
     if (!native) return;
     const channel = payload.expo?.channel ?? otaTarget(payload.android?.packageName || payload.ios?.bundleId);

@@ -46,6 +46,12 @@ export async function buildIOS(
     const uuidMatch = execFileSync("security", ["cms", "-D", "-i", provisionProfilePath], { encoding: "utf8" });
     const profileUUID = /<key>UUID<\/key>\s*<string>(.*?)<\/string>/.exec(uuidMatch)?.[1];
     if (!profileUUID) throw new Error("Could not read the UUID of the provisioning profile.");
+    // Signing fails much later with a cryptic error if the entitlements ask for what the profile lacks.
+    if (payload.deepLinks.hosts.length && !uuidMatch.includes("com.apple.developer.associated-domains")) {
+      throw new Error(
+        "The provisioning profile has no Associated Domains, which the app's link domains need. In Apple Developer, enable Associated Domains on the App ID, make a new App Store profile and upload it on the iOS page."
+      );
+    }
     // The bundle ID the profile is for (application-identifier minus the team prefix), for the export options.
     const appId = /<key>application-identifier<\/key>\s*<string>(.*?)<\/string>/.exec(uuidMatch)?.[1];
     if (appId?.includes(".")) profileBundleId = appId.slice(appId.indexOf(".") + 1);
