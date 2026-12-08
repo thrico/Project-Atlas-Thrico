@@ -7,6 +7,7 @@ import { pinYarn1 } from "./steps/dependencies";
 import { EXPO_PROJECT_ID, keysDir, OTA_CHANNEL, prepareBuild } from "./steps/config";
 import { applyBranding, downloadAssets } from "./steps/assets";
 import { applyDynamicWhitelabeling } from "./steps/whitelabel";
+import { securityScan } from "./steps/security";
 import { BuildBundle } from "./types";
 import { pointAtProject } from "./utils/brandingEngine";
 import { commandContext, executeCommand } from "./utils/command";
@@ -163,7 +164,7 @@ async function brandForApp(dir: string, app: BuildBundle["app"], versionName: st
   await applyDynamicWhitelabeling(dir, payload);
 }
 
-/** Shallow fetch of the ota branch, check the commit is on it, check it out, install with Yarn 1. */
+/** Shallow fetch of the ota branch, check the commit is on it, check it out, security scan, install with Yarn 1. */
 async function checkoutAndInstall(dir: string, commit: string): Promise<string> {
   if (!/^[0-9a-f]{40}$/.test(commit ?? "")) throw new Error(`Invalid commit ${commit}`);
   // One shallow fetch: everything arrives in a single download (a blob-less clone fetched files
@@ -177,6 +178,8 @@ async function checkoutAndInstall(dir: string, commit: string): Promise<string> 
   });
   await executeCommand("git", ["checkout", "--detach", commit], dir, `git checkout ${commit}`);
   const subject = execFileSync("git", ["log", "-1", "--pretty=%s"], { cwd: dir, encoding: "utf8" }).trim();
+  // Every OTA candidate and send is scanned before install, as a store build is (a rollback builds nothing).
+  await securityScan(dir);
   // macOS creates AppleDouble (._) sidecar files on non-HFS+ volumes (exFAT SSDs).
   // They break patch-package (._*.patch) and Metro (.__layout.tsx etc). Remove them all.
   cleanAppleDoubleFiles(dir);

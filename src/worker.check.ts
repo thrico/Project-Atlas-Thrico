@@ -16,6 +16,7 @@ import { REPO } from "./steps/repository";
 import sharp from "sharp";
 import { applyBranding } from "./steps/assets";
 import { applyDeepLinks } from "./utils/brandingEngine";
+import { securityVerdict } from "./steps/security";
 
 (async () => {
   const calls: { url: string; body: any }[] = [];
@@ -135,6 +136,11 @@ esac
 exit 0`;
   stub("git", gitBody);
   stub("yarn", "exit 0");
+  // Scanners write the report named by --report-path / --output; FAKE_<NAME> is its content (empty: nothing found).
+  for (const name of ["gitleaks", "trivy", "semgrep"])
+    stub(name, `[ -n "$FAKE_SEMGREP_FAIL" ] && [ "${name}" = semgrep ] && exit 2
+out=; prev=; for a; do case "$prev" in --report-path|--output) out=$a;; esac; prev=$a; done
+printf '%s' "$FAKE_${name.toUpperCase()}" > "$out"`);
   // node: the brand's theme/font scripts are only logged; `node -e` and scripts in bin/ run for real.
   fs.writeFileSync(path.join(bin, "node"), `#!/bin/sh\ncase "$1" in -e|${bin}/*) exec "${process.execPath}" "$@";; esac\necho "node $*" >> "${cmdLog}"\n`, { mode: 0o755 });
   // What eas update would bundle: branding.json, the in-app logo (now a real PNG) and .env.
@@ -164,7 +170,7 @@ exit 0`;
   const commands = () => {
     const lines = fs.existsSync(cmdLog) ? fs.readFileSync(cmdLog, "utf8").trim().split("\n") : [];
     fs.rmSync(cmdLog, { force: true });
-    return lines.map((l) => l.replace(otaWorkRoot.dir, "<work>"));
+    return lines.map((l) => l.replace(otaWorkRoot.dir, "<work>").replace(/\S*\/atlas-scan-[^/]+\//, "<reports>/"));
   };
   const deleted: string[] = [];
   const worker = new MobileBuildWorker() as any;
@@ -186,6 +192,10 @@ exit 0`;
     `git merge-base --is-ancestor ${sha} origin/ota`,
     `git checkout --detach ${sha}`,
     `git log -1 --pretty=%s`,
+    // Security scan of the checkout, before install: the Security Gates of Thrico's other repos.
+    `gitleaks dir . --no-banner --redact --report-format json --report-path <reports>/gitleaks.json --exit-code 0`,
+    `trivy fs . --scanners vuln,secret,misconfig --severity CRITICAL,HIGH --ignore-unfixed --skip-dirs node_modules --format json --output <reports>/trivy.json --quiet`,
+    `semgrep scan --config p/owasp-top-ten --config p/typescript --config p/javascript --config p/secrets --exclude node_modules --json --output <reports>/semgrep.json --metrics=off --quiet .`,
     `npx -y yarn@1.22.22 install --frozen-lockfile`,
     `  env  expo-tok  `, // Yarn 1 pinned through npx, not the Mac's global yarn
     `"packageManager": "yarn@1.22.22"`, // and declared, so a parent folder's packageManager isn't used
@@ -205,6 +215,42 @@ exit 0`;
   assert.ok(!commands().some((c) => c.startsWith("npx")));
   assert.deepEqual(events(), []);
   assert.deepEqual(deleted.splice(0), ["c2"]);
+
+  // A leaked secret or a CRITICAL CVE stops the candidate before install: nothing published or registered.
+  for (const [env, report] of [
+    ["FAKE_GITLEAKS", [{ RuleID: "aws-access-token", File: "src/api.ts", StartLine: 3 }]],
+    ["FAKE_TRIVY", { Results: [{ Target: "yarn.lock", Vulnerabilities: [{ Severity: "CRITICAL", VulnerabilityID: "CVE-1", PkgName: "x", InstalledVersion: "1" }] }] }],
+  ] as const) {
+    process.env[env] = JSON.stringify(report);
+    await deliver({ type: "ota-candidate", commit: sha }, "c3");
+    delete process.env[env];
+    const cmds = commands();
+    assert.ok(cmds.some((c) => c.startsWith("semgrep")) && !cmds.some((c) => c.includes("yarn") || c.includes("eas-cli")), env);
+    assert.deepEqual([events(), deleted.splice(0)], [[], ["c3"]]);
+  }
+  // The policy: secrets and fixable CRITICALs block; HIGH, misconfigs and Semgrep ERROR/WARNING are reported only.
+  assert.deepEqual(
+    securityVerdict({
+      gitleaks: [{ RuleID: "gcp-api-key", File: "google-services.json", StartLine: 18 }],
+      trivy: { Results: [
+        { Target: "yarn.lock", Vulnerabilities: [
+          { Severity: "CRITICAL", VulnerabilityID: "CVE-1", PkgName: "a", InstalledVersion: "1.0.0", FixedVersion: "1.0.1" },
+          { Severity: "HIGH", VulnerabilityID: "CVE-2", PkgName: "b", InstalledVersion: "2.0.0" },
+        ] },
+        { Target: ".env", Secrets: [{ RuleID: "github-pat", StartLine: 1 }] },
+        { Target: "Dockerfile", Misconfigurations: [{ ID: "DS002" }] },
+      ] },
+      semgrep: { results: [
+        { check_id: "rules.js.eval-detected", path: "a.js", start: { line: 4 }, extra: { severity: "WARNING" } },
+        { check_id: "rules.info-only", path: "b.js", start: { line: 1 }, extra: { severity: "INFO" } },
+      ] },
+    }),
+    {
+      blocking: ["secret gcp-api-key in google-services.json:18", "CRITICAL CVE-1 in a 1.0.0, fixed in 1.0.1", "secret github-pat in .env:1"],
+      reported: ["HIGH CVE-2 in b 2.0.0", "misconfig DS002 in Dockerfile", "semgrep WARNING eval-detected in a.js:4"],
+    },
+  );
+  assert.deepEqual(securityVerdict({ gitleaks: null, trivy: null, semgrep: null }), { blocking: [], reported: [] });
 
   // Store build: the native files point at the same Expo project and channel a send publishes to.
   const manifest = "android/app/src/main/AndroidManifest.xml";
@@ -328,8 +374,17 @@ exit 0`;
   commands();
   assert.deepEqual(events(), [{ event: "ota.sent", appId: "ibpc", requestId: "o2", status: "failure", error: "[eas update:republish] Failed with exit code 1" }]);
 
+  details("o5", { ...ownProject, action: "send" });
+  process.env.FAKE_GITLEAKS = JSON.stringify([{ RuleID: "aws-access-token", File: "src/api.ts", StartLine: 3 }]);
+  await deliver({ ...send, requestId: "o5" }, "o5");
+  delete process.env.FAKE_GITLEAKS;
+  assert.ok(!commands().some((c) => c.includes("eas-cli")), "a blocked send publishes nothing");
+  assert.deepEqual(events(), [{ event: "ota.sent", appId: "ibpc", requestId: "o5", status: "failure", error: "Security scan blocked the build: secret aws-access-token in src/api.ts:3" }]);
+
   details("o4", { ...ownProject, action: "send", channel: "1.0.229" });
+  process.env.FAKE_SEMGREP_FAIL = "1"; // report-only: Semgrep not running doesn't stop a send
   await deliver({ ...send, requestId: "o4" }, "o4");
+  delete process.env.FAKE_SEMGREP_FAIL;
   assert.ok(commands().includes(`${eas} update --channel 1.0.229 --message Fix the feed --platform all --non-interactive --json`), "a channel named after a version");
   assert.equal(events()[0].status, "success");
   cdnHits.splice(0);
@@ -362,7 +417,7 @@ exit 0`;
     ["failure", "The build worker gave up after 3 attempts"],
   ]);
   await deliver({ type: "nope" }, "x1");
-  assert.deepEqual(deleted.splice(0), ["o1", "o2", "o2b", "o4", "o3", "n1", "n2", "f1", "f2", "f3", "s3", "s4", "x1"]);
+  assert.deepEqual(deleted.splice(0), ["o1", "o2", "o2b", "o5", "o4", "o3", "n1", "n2", "f1", "f2", "f3", "s3", "s4", "x1"]);
 
   // Time limit kills the running command and fails the send.
   otaTimeLimit.ms = 200;

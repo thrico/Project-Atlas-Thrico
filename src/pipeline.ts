@@ -17,6 +17,7 @@ import {
   uploadArtifacts,
   cleanupBuild,
   applyDynamicWhitelabeling,
+  securityScan,
 } from "./steps";
 
 /** Whole-build limit; the backend fails a build after 3 hours without a report anyway. */
@@ -60,6 +61,8 @@ export class BuildPipeline {
       let artifacts: Record<string, string> = {};
       let payload!: MobilePublishPayload;
       await step("Clone", async () => ({ commit: await initAndClone(this.workDir, build.gitRef) }));
+      // Before keys and .env are written into the folder, which would read as leaked secrets.
+      await step("Security scan", () => securityScan(this.workDir));
       await step("Prepare keys", async () => {
         payload = prepareBuild(this.workDir, this.bundle);
       });

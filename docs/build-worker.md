@@ -65,6 +65,7 @@ Each step is reported `running`, then `succeeded` (or `failed`), under these nam
 | Step                                           | What happens                                                                      |
 | ---------------------------------------------- | --------------------------------------------------------------------------------- |
 | Clone                                          | Shallow clone of `gitRef`; reports the commit SHA                                 |
+| Security scan                                  | Gitleaks, Trivy, Semgrep on the checkout (below); secrets or CRITICAL CVEs fail it |
 | Prepare keys                                   | Writes the keys (table above)                                                     |
 | Download assets                                | Downloads the app icon (required) and splash                                      |
 | Apply branding                                 | App name, ids, versions, theme, `.env`, OTA channel                               |
@@ -78,6 +79,24 @@ Each step is reported `running`, then `succeeded` (or `failed`), under these nam
 
 A missing keystore, certificate, profile or team id fails the build. The worker never generates a
 signing key or falls back to automatic signing.
+
+### Security scan
+
+The same three scanners as the Security Gates in Thrico's other repos run on thrico-mobile's checkout
+before anything is built or published from it: after Clone in a store build, and after checkout (before
+`yarn install`) in every OTA candidate and send. A rollback builds nothing and is not scanned.
+
+| Finding                                         | Effect                                        |
+| ----------------------------------------------- | --------------------------------------------- |
+| Secret (Gitleaks or Trivy)                      | Fails the build or OTA job                    |
+| CRITICAL CVE with a fixed version (Trivy)       | Fails the build or OTA job                    |
+| HIGH CVE, misconfig, Semgrep ERROR/WARNING      | Logged as `Reported:` lines, build continues  |
+
+Gitleaks and Trivy must be installed on the Mac; without them every build fails. Semgrep is
+report-only: if it is missing or its rule registry can't be reached, the build goes on. A false
+positive is allowed in thrico-mobile, not here: `.gitleaks.toml`, `.trivyignore`, `.semgrepignore`.
+
+Atlas's own code is checked by `.github/workflows/security-gates.yml` with the same policy.
 
 ### Store uploads
 

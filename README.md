@@ -12,6 +12,13 @@ How it works in detail: [docs/build-worker.md](docs/build-worker.md).
 
 Needs Node 20+, Xcode + CocoaPods (iOS), Android SDK + JDK (Android), and fastlane on the PATH.
 
+Every build and OTA job is security-scanned first (see `docs/build-worker.md`), so the scanners must be
+on the PATH too:
+
+```bash
+brew install gitleaks trivy semgrep
+```
+
 ```bash
 pnpm install
 ```
@@ -65,5 +72,6 @@ Stop with Ctrl-C or SIGTERM: a running build is failed, cleaned up and reported 
 | `src/pipeline.ts` | Step order, time limit, cleanup, final report |
 | `src/utils/command.ts` | Runs a command, streams its output lines, honours the abort |
 | `src/steps/config.ts` | Writes the keys into the build folder and maps the bundle onto the payload |
+| `src/steps/security.ts` | Security scan (Gitleaks, Trivy, Semgrep) and its blocking policy |
 | `src/steps/*.ts` | Clone, assets, branding, dependencies, Android, iOS, artifacts, cleanup |
 | `src/worker.check.ts` | Self-check |

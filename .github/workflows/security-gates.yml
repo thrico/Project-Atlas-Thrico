@@ -1,0 +1,444 @@
+# Same Security Gates as Thrico's other repos (entity-login, backend, ai-gateway), for Atlas's own code.
+# The thrico-mobile code Atlas builds is scanned by the worker's "Security scan" step (src/steps/security.ts).
+# Policy, the same in both places: secrets and fixable CRITICAL CVEs block; the rest is reported.
+name: Security Gates
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    # Weekly Monday 03:00 UTC compliance scan for continuous Stage 2 evidence
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      notify_on_pass:
+        description: "Send Slack summary even if 0 security findings are detected"
+        required: false
+        default: "false"
+
+# ISO 27001 Annex A.8.2 — Least-privilege GITHUB_TOKEN
+permissions:
+  contents: read
+
+concurrency:
+  group: security-gates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan-gitleaks:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      secrets_found: ${{ steps.gitleaks_summary.outputs.count }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks
+        run: |
+          GITLEAKS_VERSION="8.24.2"
+          if ! command -v gitleaks >/dev/null 2>&1; then
+            mkdir -p "${RUNNER_TEMP:-/tmp}/gitleaks-bin"
+            curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "${RUNNER_TEMP:-/tmp}/gitleaks.tar.gz"
+            tar -xzf "${RUNNER_TEMP:-/tmp}/gitleaks.tar.gz" -C "${RUNNER_TEMP:-/tmp}/gitleaks-bin" gitleaks
+            export PATH="${RUNNER_TEMP:-/tmp}/gitleaks-bin:${PATH}"
+            echo "${RUNNER_TEMP:-/tmp}/gitleaks-bin" >> "${GITHUB_PATH}"
+          fi
+          gitleaks version
+
+      - name: Scan incoming changes for hardcoded secrets (Blocking)
+        id: gitleaks
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.event.before }}" != "" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            RANGE="${{ github.event.before }}..${{ github.sha }}"
+          else
+            RANGE="HEAD~1..HEAD"
+          fi
+          echo "Scanning commit range: ${RANGE}"
+          gitleaks git --no-banner --redact \
+            --log-opts="${RANGE}" \
+            --report-format json \
+            --report-path gitleaks-report.json \
+            --exit-code 1
+
+      - name: Summarize Gitleaks findings
+        id: gitleaks_summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          count = 0
+          if os.path.exists("gitleaks-report.json"):
+              try:
+                  data = json.load(open("gitleaks-report.json"))
+                  if isinstance(data, list):
+                      count = len(data)
+              except Exception:
+                  count = 0
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"count={count}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Gitleaks Secret Scan Summary\n")
+              f.write(f"- **Secrets Detected:** {count}\n")
+          EOF
+
+      - name: Upload Gitleaks audit artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gitleaks-report-${{ github.run_id }}
+          path: gitleaks-report.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  vuln-and-iac-scan-trivy:
+    name: Dependency & Container Misconfig Scan (Trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      vulns: ${{ steps.trivy_summary.outputs.vulns }}
+      critical_vulns: ${{ steps.trivy_summary.outputs.critical_vulns }}
+      high_vulns: ${{ steps.trivy_summary.outputs.high_vulns }}
+      misconfigs: ${{ steps.trivy_summary.outputs.misconfigs }}
+      secrets: ${{ steps.trivy_summary.outputs.secrets }}
+      top_findings: ${{ steps.trivy_summary.outputs.top_findings }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Run Trivy filesystem & Dockerfile scan (JSON artifact)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: json
+          output: trivy-report.json
+          exit-code: "0"
+
+      - name: Summarize Trivy findings in Job Summary
+        id: trivy_summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          vulns = crit = high = misconfigs = secrets = 0
+          top_crit, top_high, top_misc = [], [], []
+          if os.path.exists("trivy-report.json"):
+              try:
+                  data = json.load(open("trivy-report.json"))
+                  for r in data.get("Results", []):
+                      for v in (r.get("Vulnerabilities") or []):
+                          vulns += 1
+                          sev = (v.get("Severity") or "").upper()
+                          vid = v.get("VulnerabilityID") or "CVE"
+                          pkg = v.get("PkgName") or ""
+                          label = f"{vid} ({pkg})" if pkg else vid
+                          if sev == "CRITICAL":
+                              crit += 1
+                              if label not in top_crit:
+                                  top_crit.append(label)
+                          elif sev == "HIGH":
+                              high += 1
+                              if label not in top_high:
+                                  top_high.append(label)
+                      for m in (r.get("Misconfigurations") or []):
+                          misconfigs += 1
+                          mid = m.get("ID") or m.get("AVDID") or "MISCONFIG"
+                          if mid not in top_misc:
+                              top_misc.append(mid)
+                      secrets += len(r.get("Secrets") or [])
+              except Exception:
+                  pass
+          top = (top_crit[:3] + top_high[:2] + top_misc[:2])[:5]
+          top_str = ", ".join(top).replace("\n", " ").replace("\r", " ")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"vulns={vulns}\n")
+              out.write(f"critical_vulns={crit}\n")
+              out.write(f"high_vulns={high}\n")
+              out.write(f"misconfigs={misconfigs}\n")
+              out.write(f"secrets={secrets}\n")
+              out.write(f"top_findings={top_str}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Trivy Security Scan Summary (CRITICAL & HIGH)\n")
+              f.write(f"- **Vulnerabilities:** {vulns} (CRITICAL: {crit}, HIGH: {high})\n")
+              f.write(f"- **IaC / Dockerfile Misconfigurations:** {misconfigs}\n")
+              f.write(f"- **Secrets:** {secrets}\n")
+          EOF
+        env:
+          PYTHONWARNINGS: ignore
+
+      - name: Upload Trivy audit artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: trivy-report-${{ github.run_id }}
+          path: trivy-report.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  sast-semgrep:
+    name: Static Application Security Testing (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: semgrep/semgrep:latest
+    outputs:
+      total: ${{ steps.semgrep_summary.outputs.total }}
+      errors: ${{ steps.semgrep_summary.outputs.errors }}
+      warnings: ${{ steps.semgrep_summary.outputs.warnings }}
+      top_rules: ${{ steps.semgrep_summary.outputs.top_rules }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Run Semgrep SAST (OWASP Top 10, TS/JS, Secrets)
+        run: |
+          semgrep scan \
+            --config p/owasp-top-ten \
+            --config p/typescript \
+            --config p/javascript \
+            --config p/secrets \
+            --exclude "node_modules" \
+            --exclude "dist" \
+            --exclude "builds" \
+            --json --output semgrep-report.json \
+            --metrics=off || true
+
+      - name: Summarize Semgrep findings in Job Summary
+        id: semgrep_summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          from collections import Counter
+          results = []
+          if os.path.exists("semgrep-report.json"):
+              try:
+                  data = json.load(open("semgrep-report.json"))
+                  results = data.get("results", []) or []
+              except Exception:
+                  results = []
+          counts = Counter((r.get("extra", {}).get("severity") or "INFO").upper() for r in results)
+          rule_counts = Counter(
+              (r.get("check_id") or "rule").split(".")[-1]
+              for r in results
+              if (r.get("extra", {}).get("severity") or "INFO").upper() in ("ERROR", "WARNING")
+          )
+          top_rules = ", ".join(f"{rule} ({cnt})" for rule, cnt in rule_counts.most_common(5))
+          top_rules = top_rules.replace("\n", " ").replace("\r", " ")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"total={len(results)}\n")
+              out.write(f"errors={counts.get('ERROR', 0)}\n")
+              out.write(f"warnings={counts.get('WARNING', 0)}\n")
+              out.write(f"top_rules={top_rules}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Semgrep SAST Summary\n")
+              f.write(f"- **Total Findings:** {len(results)}\n")
+              for sev in ["ERROR", "WARNING", "INFO"]:
+                  f.write(f"- **{sev}:** {counts.get(sev, 0)}\n")
+          EOF
+
+      - name: Upload Semgrep audit artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: semgrep-report-${{ github.run_id }}
+          path: semgrep-report.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  notify-slack-security:
+    name: Notify Slack on Security Findings
+    needs: [secret-scan-gitleaks, vuln-and-iac-scan-trivy, sast-semgrep]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post security alert to Slack
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_SECURITY_WEBHOOK_URL || secrets.SLACK_CI_WEBHOOK_URL }}
+          GITLEAKS_RESULT: ${{ needs.secret-scan-gitleaks.result }}
+          GITLEAKS_COUNT: ${{ needs.secret-scan-gitleaks.outputs.secrets_found }}
+          TRIVY_RESULT: ${{ needs.vuln-and-iac-scan-trivy.result }}
+          TRIVY_VULNS: ${{ needs.vuln-and-iac-scan-trivy.outputs.vulns }}
+          TRIVY_CRITICAL: ${{ needs.vuln-and-iac-scan-trivy.outputs.critical_vulns }}
+          TRIVY_HIGH: ${{ needs.vuln-and-iac-scan-trivy.outputs.high_vulns }}
+          TRIVY_MISCONFIGS: ${{ needs.vuln-and-iac-scan-trivy.outputs.misconfigs }}
+          TRIVY_SECRETS: ${{ needs.vuln-and-iac-scan-trivy.outputs.secrets }}
+          TRIVY_TOP: ${{ needs.vuln-and-iac-scan-trivy.outputs.top_findings }}
+          SEMGREP_RESULT: ${{ needs.sast-semgrep.result }}
+          SEMGREP_TOTAL: ${{ needs.sast-semgrep.outputs.total }}
+          SEMGREP_ERRORS: ${{ needs.sast-semgrep.outputs.errors }}
+          SEMGREP_WARNINGS: ${{ needs.sast-semgrep.outputs.warnings }}
+          SEMGREP_TOP: ${{ needs.sast-semgrep.outputs.top_rules }}
+          NOTIFY_ON_PASS: ${{ inputs.notify_on_pass || 'true' }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, urllib.request
+
+          webhook = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
+          if not webhook:
+              print("No SLACK_SECURITY_WEBHOOK_URL / SLACK_CI_WEBHOOK_URL secret configured; skipping Slack notification.")
+              raise SystemExit(0)
+
+          def to_int(val):
+              try:
+                  return int((val or "0").strip())
+              except ValueError:
+                  return 0
+
+          gl_res = os.environ.get("GITLEAKS_RESULT", "unknown")
+          tr_res = os.environ.get("TRIVY_RESULT", "unknown")
+          sg_res = os.environ.get("SEMGREP_RESULT", "unknown")
+
+          gl_cnt = to_int(os.environ.get("GITLEAKS_COUNT"))
+          tr_vulns = to_int(os.environ.get("TRIVY_VULNS"))
+          tr_crit = to_int(os.environ.get("TRIVY_CRITICAL"))
+          tr_high = to_int(os.environ.get("TRIVY_HIGH"))
+          tr_misc = to_int(os.environ.get("TRIVY_MISCONFIGS"))
+          tr_sec = to_int(os.environ.get("TRIVY_SECRETS"))
+          tr_top = (os.environ.get("TRIVY_TOP") or "").strip()
+
+          sg_err = to_int(os.environ.get("SEMGREP_ERRORS"))
+          sg_warn = to_int(os.environ.get("SEMGREP_WARNINGS"))
+          sg_top = (os.environ.get("SEMGREP_TOP") or "").strip()
+
+          any_failed = any(r == "failure" for r in (gl_res, tr_res, sg_res))
+          has_findings = any([gl_cnt > 0, tr_vulns > 0, tr_misc > 0, tr_sec > 0, sg_err > 0, sg_warn > 0])
+          notify_on_pass = (os.environ.get("NOTIFY_ON_PASS", "false").strip().lower() == "true")
+
+          if not (any_failed or has_findings or notify_on_pass):
+              print("All security gates passed with 0 actionable findings; skipping Slack alert.")
+              raise SystemExit(0)
+
+          is_critical = any_failed or gl_cnt > 0 or tr_sec > 0 or tr_crit > 0
+          if is_critical:
+              header = "🚨 [CRITICAL] CI/CD Security Alert"
+          elif has_findings:
+              header = "🛡️ [SECURITY] CI/CD Findings Detected"
+          else:
+              header = "✅ [SECURITY] CI/CD Security Gates Passed"
+
+          repo = os.environ["REPO"]
+          branch = os.environ["BRANCH"]
+          event_name = os.environ["EVENT_NAME"]
+          actor = os.environ["ACTOR"]
+          short_sha = os.environ["SHA"][:8]
+          run_url = os.environ["RUN_URL"]
+
+          gl_icon = "🔴" if (gl_res != "success" or gl_cnt > 0) else "✅"
+          tr_icon = "🔴" if (tr_res != "success" or tr_crit > 0 or tr_sec > 0) else ("🟠" if (tr_high > 0 or tr_misc > 0) else "✅")
+          sg_icon = "🔴" if (sg_res != "success" or sg_err > 0) else ("🟠" if sg_warn > 0 else "✅")
+
+          lines = [
+              f"{gl_icon} *Gitleaks (Secrets):* `{gl_res}` — *{gl_cnt}* secret(s) detected",
+              f"{tr_icon} *Trivy (Deps & IaC):* `{tr_res}` — *{tr_crit}* CRITICAL, *{tr_high}* HIGH vulns | *{tr_misc}* misconfigs | *{tr_sec}* secrets",
+          ]
+          if tr_top:
+              lines.append(f"      ↳ Top Trivy: `{tr_top}`")
+          lines.append(
+              f"{sg_icon} *Semgrep (OWASP SAST):* `{sg_res}` — *{sg_err}* ERROR, *{sg_warn}* WARNING"
+          )
+          if sg_top:
+              lines.append(f"      ↳ Top Semgrep: `{sg_top}`")
+
+          payload = {
+              "text": f"{header} — {repo} ({branch})",
+              "blocks": [
+                  {"type": "header", "text": {"type": "plain_text", "text": header, "emoji": True}},
+                  {
+                      "type": "section",
+                      "fields": [
+                          {"type": "mrkdwn", "text": f"*Repository:*\n`{repo}`"},
+                          {"type": "mrkdwn", "text": f"*Branch / Trigger:*\n`{branch}` ({event_name})"},
+                          {"type": "mrkdwn", "text": f"*Actor:*\n`{actor}`"},
+                          {"type": "mrkdwn", "text": f"*Commit:*\n`{short_sha}`"},
+                      ],
+                  },
+                  {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}},
+                  {
+                      "type": "section",
+                      "text": {"type": "mrkdwn", "text": f"🔎 <{run_url}|View GitHub Actions Run & 90-Day Audit Reports>"},
+                  },
+              ],
+          }
+
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print(f"Slack alert delivered (HTTP {resp.status}).")
+          PYEOF
+
+  security-gate-verdict:
+    name: Enforce Security Gate Verdict
+    needs: [secret-scan-gitleaks, vuln-and-iac-scan-trivy, sast-semgrep]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all security gates are clean
+        env:
+          GITLEAKS_RESULT: ${{ needs.secret-scan-gitleaks.result }}
+          GITLEAKS_COUNT: ${{ needs.secret-scan-gitleaks.outputs.secrets_found }}
+          TRIVY_RESULT: ${{ needs.vuln-and-iac-scan-trivy.result }}
+          TRIVY_CRITICAL: ${{ needs.vuln-and-iac-scan-trivy.outputs.critical_vulns }}
+          TRIVY_SECRETS: ${{ needs.vuln-and-iac-scan-trivy.outputs.secrets }}
+          SEMGREP_RESULT: ${{ needs.sast-semgrep.result }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, sys
+
+          def to_int(val):
+              try:
+                  return int((val or "0").strip())
+              except ValueError:
+                  return 0
+
+          reasons = []
+          for name, key in [
+              ("Gitleaks", "GITLEAKS_RESULT"),
+              ("Trivy", "TRIVY_RESULT"),
+              ("Semgrep", "SEMGREP_RESULT"),
+          ]:
+              res = os.environ.get(key, "unknown")
+              if res != "success":
+                  reasons.append(f"{name} job did not succeed ({res})")
+
+          # HIGH CVEs, misconfigs and Semgrep findings are in the reports and on Slack, but don't block.
+          checks = [
+              ("Gitleaks secrets", to_int(os.environ.get("GITLEAKS_COUNT"))),
+              ("Trivy CRITICAL vulns", to_int(os.environ.get("TRIVY_CRITICAL"))),
+              ("Trivy secrets", to_int(os.environ.get("TRIVY_SECRETS"))),
+          ]
+          for label, count in checks:
+              if count > 0:
+                  reasons.append(f"{label}: {count}")
+
+          if reasons:
+              print("❌ Security gate blocked this change:")
+              for r in reasons:
+                  print(f"   - {r}")
+              sys.exit(1)
+
+          print("✅ No secrets or CRITICAL vulnerabilities. Merge allowed.")
+          PYEOF
