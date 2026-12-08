@@ -33,6 +33,8 @@ export function pointAtProject(dir: string, d: NonNullable<MobilePublishPayload[
   fs.writeFileSync(p, JSON.stringify(json, null, 2));
 }
 
+const THRICO_ID = 'com.pulseplaydigital.thrico';
+
 /** Replace with `pattern`'s groups kept; fail the build when it isn't there rather than ship thrico://. */
 const replaceIn = (file: string, pattern: RegExp, replacement: string, what: string) => {
   const content = fs.readFileSync(file, 'utf8');
@@ -44,7 +46,11 @@ const replaceIn = (file: string, pattern: RegExp, replacement: string, what: str
  * The app's own URL scheme and link domains. app.json always (the JS bundle reads the scheme, OTA too);
  * Info.plist, entitlements and the manifest only for store builds.
  */
-export function applyDeepLinks(dir: string, links: MobilePublishPayload['deepLinks'], { native = true } = {}) {
+export function applyDeepLinks(
+  dir: string,
+  links: MobilePublishPayload['deepLinks'],
+  { native = true, ids = {} as { ios?: string; android?: string } } = {}
+) {
   const { scheme, hosts } = links;
   if (scheme) {
     const p = path.join(dir, 'app.json');
@@ -58,6 +64,16 @@ export function applyDeepLinks(dir: string, links: MobilePublishPayload['deepLin
     replaceIn(path.join(dir, 'ios', 'Thrico', 'Info.plist'), /(<key>CFBundleURLSchemes<\/key>\s*<array>\s*<string>)thrico(<\/string>)/, `$1${scheme}$2`, 'The thrico URL scheme');
     replaceIn(manifest, /(<data android:scheme=")thrico("\/>)/, `$1${scheme}$2`, 'The thrico URL scheme');
   }
+  // Expo also registers the bundle ID / package as a scheme. Left as Thrico's, every app would share
+  // com.pulseplaydigital.thrico://, so it becomes the app's own ID (always unique; no dashboard setting needed).
+  const ID_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*$/;
+  const ownId = (file: string, pattern: RegExp, id: string | undefined) => {
+    if (!id || id === THRICO_ID || !ID_SCHEME.test(id) || !fs.existsSync(file)) return;
+    const content = fs.readFileSync(file, 'utf8');
+    if (pattern.test(content)) fs.writeFileSync(file, content.replace(pattern, `$1${id}$2`));
+  };
+  ownId(path.join(dir, 'ios', 'Thrico', 'Info.plist'), /(<key>CFBundleURLSchemes<\/key>\s*<array>[\s\S]*?<string>)com\.pulseplaydigital\.thrico(<\/string>)/, ids.ios);
+  ownId(manifest, /(<data android:scheme=")com\.pulseplaydigital\.thrico("\/>)/, ids.android);
   if (hosts.length) {
     const data = hosts.map((h) => `\n        <data android:host="${h}"/>`).join('');
     // Verified https links open the app instead of the browser; each host serves /.well-known/assetlinks.json.
@@ -235,7 +251,10 @@ export class BrandingEngine {
     console.log('Injected environment variables into .env');
 
     // 9. Deep links: the app's own scheme and link domains (app.json for OTA too).
-    applyDeepLinks(workingDir, payload.deepLinks, { native });
+    applyDeepLinks(workingDir, payload.deepLinks, {
+      native,
+      ids: { ios: payload.ios?.bundleId, android: sanitizedPackageName },
+    });
 
     // 10. OTA: the app follows its own Expo project and channel, where the dashboard's Send publishes.
     //    Without a project it gets a channel of its own in Thrico's, so Thrico's updates never reach it.

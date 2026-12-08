@@ -252,11 +252,13 @@ exit 0`;
     const links = { scheme: "acme", domains: [{ label: "Community", host: "community.acme.com" }, { label: "Web", host: "acme.com" }] };
     const payload = prepareBuild(dir, { ...bundle, app: { ...bundle.app, deepLinks: links }, secrets: {} });
     assert.deepEqual(payload.deepLinks, { scheme: "acme", hosts: ["community.acme.com", "acme.com"] });
-    applyDeepLinks(dir, payload.deepLinks);
+    applyDeepLinks(dir, payload.deepLinks, { ids: { ios: "com.acme.App", android: "com.acme.app" } });
     assert.equal(JSON.parse(read("app.json")).expo.scheme, "acme");
-    assert.match(read("ios/Thrico/Info.plist"), /<string>acme<\/string>\s*<string>com\.pulseplaydigital\.thrico<\/string>/);
+    // Expo's bundle-ID scheme becomes the app's own ID, so no two apps share a scheme.
+    assert.match(read("ios/Thrico/Info.plist"), /<string>acme<\/string>\s*<string>com\.acme\.App<\/string>/);
     const m = read(manifest);
     assert.ok(m.includes(`<data android:scheme="acme"/>`) && !m.includes(`android:scheme="thrico"`));
+    assert.ok(m.includes(`<data android:scheme="com.acme.app"/>`) && !m.includes("pulseplaydigital"));
     assert.match(m, /<intent-filter android:autoVerify="true">[\s\S]*android:scheme="https"[\s\S]*android:host="community\.acme\.com"[\s\S]*android:host="acme\.com"[\s\S]*<\/intent-filter>\s*<\/activity>\s*<activity android:name="com\.facebook/);
     const ent = read("ios/Thrico/Thrico.entitlements");
     assert.match(ent, /aps-environment[\s\S]*associated-domains<\/key>\s*<array>\s*<string>applinks:community\.acme\.com<\/string>\s*<string>applinks:acme\.com<\/string>\s*<\/array>\s*<\/dict>/);
@@ -271,6 +273,14 @@ exit 0`;
     // Nothing set: files keep thrico://.
     applyDeepLinks(dir, { hosts: [] });
     assert.equal(read(manifest), "untouched");
+    // No scheme on the dashboard: thrico:// stays, but the bundle-ID scheme is still the app's own.
+    write("ios/Thrico/Info.plist", `<key>CFBundleURLSchemes</key>\n\t\t\t<array>\n\t\t\t\t<string>thrico</string>\n\t\t\t\t<string>com.pulseplaydigital.thrico</string>\n\t\t\t</array>`);
+    applyDeepLinks(dir, { hosts: [] }, { ids: { ios: "com.other.app" } });
+    assert.match(read("ios/Thrico/Info.plist"), /<string>thrico<\/string>\s*<string>com\.other\.app<\/string>/);
+    // Thrico's own build, or an ID that can't be a scheme, leaves the file alone.
+    write("ios/Thrico/Info.plist", `<key>CFBundleURLSchemes</key>\n\t\t\t<array>\n\t\t\t\t<string>thrico</string>\n\t\t\t\t<string>com.pulseplaydigital.thrico</string>\n\t\t\t</array>`);
+    applyDeepLinks(dir, { hosts: [] }, { ids: { ios: "com.pulseplaydigital.thrico", android: "com.my_app" } });
+    assert.match(read("ios/Thrico/Info.plist"), /<string>com\.pulseplaydigital\.thrico<\/string>/);
     // Bad values from the API never reach the native files.
     assert.throws(() => prepareBuild(dir, { ...bundle, app: { ...bundle.app, deepLinks: { scheme: "a\"/><x" } }, secrets: {} }), /Invalid URL scheme/);
     assert.throws(() => prepareBuild(dir, { ...bundle, app: { ...bundle.app, deepLinks: { domains: [{ label: "x", host: "a.com\"/>" }] } }, secrets: {} }), /Invalid link domain/);
