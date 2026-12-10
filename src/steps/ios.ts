@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import { execFileSync } from "child_process";
 import { MobilePublishPayload } from "../types";
-import { executeCommand } from "../utils/command";
+import { commandContext, executeCommand } from "../utils/command";
 import { cleanAppleDoubleFiles } from "../utils/workRoot";
 import { sentryEnv } from "./android";
 
@@ -120,7 +120,11 @@ export async function buildIOS(
 
   console.log("Installing CocoaPods...");
   cleanAppleDoubleFiles(workDir);
-  await executeCommand("pod", ["install"], iosDir, "IOS PODS");
+  // React Native downloads Hermes from Maven in every new build folder. repo1.maven.org has crawled at
+  // a few KB/s and left a bad tarball behind, so use Google's mirror of Maven Central.
+  await executeCommand("pod", ["install"], iosDir, "IOS PODS", {
+    ENTERPRISE_REPOSITORY: process.env.ENTERPRISE_REPOSITORY || "https://maven-central.storage-download.googleapis.com/maven2",
+  });
 
   // ─── 3. Setup Fastlane ───
 
@@ -208,6 +212,21 @@ platform :ios do
   end
 end`,
   );
-  await executeCommand("fastlane", ["publish"], iosDir, "FASTLANE IOS PUBLISH");
+  // fastlane fails an upload on any "ERROR:" line from altool, even one Apple's tool recovers from
+  // (CDUploaderStateInfoResumeFilePath on Xcode 27). altool's own success line decides.
+  const log = commandContext.log;
+  let accepted = false;
+  commandContext.log = (line) => {
+    if (line.includes("UPLOAD SUCCEEDED with no errors")) accepted = true;
+    (log ?? console.log)(line);
+  };
+  try {
+    await executeCommand("fastlane", ["publish"], iosDir, "FASTLANE IOS PUBLISH");
+  } catch (err) {
+    if (!accepted) throw err;
+    commandContext.log("fastlane reported an error, but Apple accepted the upload; treating it as uploaded.");
+  } finally {
+    commandContext.log = log;
+  }
   return { storeUpload: { track: "testflight", status: "uploaded", message: "Uploaded to TestFlight; Apple is processing it" } };
 }
