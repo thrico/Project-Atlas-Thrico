@@ -50,8 +50,14 @@ export class AssetGenerator {
       await sharp(sourceImage)
         .resize(size.size, size.size)
         .toFile(path.join(dir, "ic_launcher_round.png"));
+      // The launcher shows only the middle 72dp of the 108dp foreground, so the
+      // icon goes there. Its edge pixels fill the rest, so a coloured icon has
+      // no white ring.
+      const visibleSize = (size.foregroundSize * 72) / 108;
+      const margin = (size.foregroundSize - visibleSize) / 2;
       await sharp(sourceImage)
-        .resize(size.foregroundSize, size.foregroundSize)
+        .resize(visibleSize, visibleSize)
+        .extend({ top: margin, bottom: margin, left: margin, right: margin, extendWith: "copy" })
         .toFile(path.join(dir, "ic_launcher_foreground.png"));
     }
 

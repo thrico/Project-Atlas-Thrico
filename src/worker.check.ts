@@ -15,6 +15,7 @@ import { networkRetry, otaTimeLimit, otaWorkRoot } from "./ota";
 import { REPO } from "./steps/repository";
 import sharp from "sharp";
 import { applyBranding } from "./steps/assets";
+import { AssetGenerator } from "./utils/assetGenerator";
 import { applyDeepLinks } from "./utils/brandingEngine";
 import { securityVerdict } from "./steps/security";
 
@@ -463,6 +464,23 @@ printf '%*s' $((n - 1)) '' > "${cmdLog}.fails"; echo "[!] Google Api Error: Inva
   playError("Version code 18 has already been used.", 9);
   await assert.rejects(uploadAndroid(workDir, play), /exit code 1/);
   assert.equal(commands().length, 1);
+
+  // Android adaptive icon: the whole icon sits in the visible middle 72/108, with its edge colour around it.
+  const iconDir = fs.mkdtempSync(path.join(os.tmpdir(), "icon-check-"));
+  const iconFile = path.join(iconDir, "icon.png");
+  const square = await sharp({ create: { width: 240, height: 240, channels: 3, background: "#00f" } }).png().toBuffer();
+  await sharp({ create: { width: 480, height: 480, channels: 3, background: "#f00" } })
+    .composite([{ input: square, left: 0, top: 0 }]).png().toFile(iconFile);
+  await AssetGenerator.generateIcons(iconFile, iconDir);
+  const foreground = await sharp(path.join(iconDir, "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png"))
+    .removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  assert.deepEqual([foreground.info.width, foreground.info.height], [432, 432]);
+  const pixel = (x: number, y: number) => [...foreground.data.subarray((y * 432 + x) * 3, (y * 432 + x) * 3 + 3)];
+  assert.deepEqual(pixel(0, 0), [0, 0, 255]);
+  assert.deepEqual(pixel(200, 200), [0, 0, 255]);
+  assert.deepEqual(pixel(232, 232), [255, 0, 0]);
+  assert.deepEqual(pixel(431, 431), [255, 0, 0]);
+  fs.rmSync(iconDir, { recursive: true, force: true });
 
   fs.rmSync(workDir, { recursive: true, force: true });
   server.close();
